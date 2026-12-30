@@ -1,8 +1,8 @@
-# cellenone2timstof
+# cellenone2msi
 
 Targeted MALDI acquisition of cells dispensed on a slide: turn a **cellenONE field file (`.fld`)** and a **scan of the slide** into spot positions and **flexImaging acquisition regions** for a Bruker timsTOF fleX.
 
-> **Status: prototype.** Spot positioning has been run on one slide (6 x 50 array). The `.mis` export has only been tested on a minimal synthetic file, not yet validated on the instrument.
+> **Status: prototype.** Spot positioning has been run on one slide (6 x 50 array) for single cell data analysis
 
 ## Why
 
@@ -10,7 +10,7 @@ The dispenser already knows the layout of the array. Instead of searching the wh
 
 ```
 cellenONE .fld ──┐
-                 ├─> cellenone2timstof ──> positions (.txt, .csv)
+                 ├─> cellenone2msi ──> positions (.txt, .csv)
 slide scan ──────┘          │              control image (.png)
 flexImaging .mis (taught) ──┘            > one region per spot (.mis)
 ```
@@ -32,17 +32,15 @@ Draw fiducial marks on the slide, dispense, then scan it. Use the **same image f
 ### 2. Prepare the sequence in flexImaging
 
 1. Create a sequence with the scan.
-2. Teach the fiducials.
-3. Draw **one** region with the acquisition method and raster you want. It is used as the model for all others.
-4. Save the `.mis`.
+2. Teach the fiducials
 
 ### 3. Run
 
 ```bash
-python cellenone2timstof.py --fld slide.fld --scan slide.jpg --mis sequence.mis --out run1
+python cellenone2msi.py --fld slide.fld --scan slide.jpg # you can specify the size of the square by adding --region-um, by default 500 µm
 ```
 
-A window opens: click the **first and last spot of each row**, top to bottom, then press Enter. The clicked points are saved to `run1_ends.txt`; pass them back with `--ends "x,y;x,y;..."` to reproduce the run without clicking.
+A window opens: click the **first and last spot of each row**, top to bottom, then press Enter. 
 
 | Option | Meaning | Default |
 |---|---|---|
@@ -77,23 +75,14 @@ Open `run1_check.png`. **Green**: a deposit was found on the scan. **Orange**: t
 
 ## Limitations
 
-- A deposit seen on the scan is **not proof of a cell**, nor of a single cell. Confirm occupancy with the dispenser's isolation report or images.
 - The `.fld` describes the programmed pattern, not what was actually dispensed.
 - The image scale assumes rows close to evenly spaced along X.
 - Dust or fibres close to an expected position can attract it: always inspect the control image.
 
-## Test
 
-```bash
-python tests/test_synthetic.py
-```
 
-## Acknowledgements
-
-The idea of targeting single cells from a slide image was explored by [SoloCell](https://github.com/mehtalabmusc/SoloCell) (Mehta Lab, MUSC). This project is an independent implementation and contains none of its code.
-
-Not affiliated with or endorsed by Cellenion or Bruker.
 
 ## License
 
 [MIT](LICENSE)
+Not affiliated with or endorsed by Cellenion or Bruker.
