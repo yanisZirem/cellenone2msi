@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """cellenONE field file (.fld) + slide scan -> spot positions (.txt) and flexImaging regions (.mis).
 Needs: numpy, opencv-python."""
-import argparse, copy, csv, re, sys
-import xml.etree.ElementTree as ET
+import argparse, csv, itertools, math, os, re, sys
 import cv2
 import numpy as np
 
@@ -61,24 +60,54 @@ def track(cen, area, ends, nx, ny, radius):
             res[(r + 1, c + 1)] = (new[0], new[1], int(found), int(area[i]) if found else 0)
     return res
 
-def write_mis(template, out, res, side):
-    tree = ET.parse(template)
-    root = tree.getroot()
-    areas = root.findall("Area")
-    if not areas: sys.exit("Template .mis has no <Area>: draw one region in flexImaging first")
-    model, at = areas[0], list(root).index(areas[0])
-    rect = len(model.findall("Point")) == 2
-    for a in areas: root.remove(a)
-    h = side / 2
-    for k, ((r, c), (x, y, *_)) in enumerate(sorted(res.items())):
-        a = copy.deepcopy(model)
-        a.set("Name", f"R{r:02d}C{c:02d}")
-        for p in a.findall("Point"): a.remove(p)
+def check_mis(path, scan, width, height, um_per_px):
+    """flexImaging stores coordinates as image pixels times a whole factor (4, 8... seen).
+    Return that factor, deduced from the teaching scale and the array pitch."""
+    t = open(path, encoding="utf-8", errors="replace").read()
+    used = re.search(r"<ImageFile>(.+?)</ImageFile>", t)
+    if used and os.path.basename(scan).lower() != used[1].lower():
+        sys.exit(f"--scan must be '{used[1]}', the copy flexImaging created next to the .mis "
+                 "(it is rotated and rescaled: the original scan gives shifted regions)")
+    pts = [tuple(map(float, re.split("[,;]", m))) for m in re.findall(r"<TeachPoint>(.*?)</TeachPoint>", t)]
+    if len(pts) < 3: sys.exit("The .mis has fewer than 3 teach points: teach it in flexImaging first")
+    taught = np.median([math.dist(p[2:], q[2:]) / math.dist(p[:2], q[:2])
+                        for p, q in itertools.combinations(pts, 2)])
+    ratio = um_per_px / taught
+    factor = round(ratio)
+    if factor < 1 or abs(ratio / factor - 1) > 0.10:
+        sys.exit(f"Scale mismatch: the .mis says {taught:.2f} um/unit, --scan and the .fld say "
+                 f"{um_per_px:.2f} um/px (ratio {ratio:.2f}). Is --scan the image of this .mis?")
+    if any(p[0] >= width * factor or p[1] >= height * factor for p in pts):
+        sys.exit("Teach points fall outside --scan: use the same image as in flexImaging")
+    return factor
+
+def write_mis(template, out, res, side, factor=1, raster=10):
+    """Text splice: everything outside the <Area> blocks is kept byte for byte."""
+    t = open(template, "rb").read().decode("utf-8")
+    areas = list(re.finditer(r"[ \t]*<Area\b.*?</Area>[ \t]*\r?\n?", t, re.S))
+    nl = "\r\n" if "\r\n" in t else "\n"
+    if areas:
+        model = areas[0].group(0)
+    else:                                          # taught sequence without any region yet
+        method = re.search(r"<Method>.*?</Method>", t)
+        model = nl.join(['<Area Type="0" Name="01" Enabled="0" ShowSpectra="0" SpectrumColor="#993333">',
+                         f"<Raster>{raster},{raster}</Raster>", method.group(0) if method else "",
+                         "<Point>0,0</Point>", "<Point>0,0</Point>", "</Area>", ""])
+    rect = len(re.findall(r"<Point>", model)) == 2
+    body = re.sub(r"[ \t]*<Point>.*?</Point>\r?\n?", "", model)
+    h, blocks = side / 2, []
+    for (r, c), (x, y, *_) in sorted(res.items()):
         corners = [(x-h, y-h), (x+h, y+h)] if rect else [(x-h, y-h), (x+h, y-h), (x+h, y+h), (x-h, y+h)]
-        for px, py in corners:
-            ET.SubElement(a, "Point").text = f"{round(px)},{round(py)}"
-        root.insert(at + k, a)
-    tree.write(out, encoding="UTF-8", xml_declaration=True)
+        points = "".join(f"<Point>{round(px*factor)},{round(py*factor)}</Point>{nl}" for px, py in corners)
+        block = re.sub(r'\bName="[^"]*"', f'Name="R{r:02d}C{c:02d}"', body, count=1)
+        blocks.append(block.replace("</Area>", points + "</Area>"))
+    if areas:
+        rest = "".join(t[i.end():j.start()] for i, j in zip(areas, areas[1:]))
+        new = t[:areas[0].start()] + "".join(blocks) + rest + t[areas[-1].end():]
+    else:
+        end = t.rindex("</ImagingSequence>")
+        new = t[:end] + "".join(blocks) + t[end:]
+    open(out, "wb").write(new.encode("utf-8"))
 
 def main():
     p = argparse.ArgumentParser()
@@ -86,7 +115,10 @@ def main():
     p.add_argument("--scan", required=True)
     p.add_argument("--out", default="positions")
     p.add_argument("--ends", help="x,y;x,y;... first and last spot of each row, top to bottom. Omit to click.")
-    p.add_argument("--mis", help=".mis saved by flexImaging (same scan, taught, one region drawn)")
+    p.add_argument("--mis", help=".mis saved by flexImaging (same scan, taught; a drawn region is used as model)")
+    p.add_argument("--only-seen", action="store_true",
+                   help="write to the .mis only the spots found on the scan (green squares)")
+    p.add_argument("--raster", type=int, default=10, help="raster in um, if the .mis has no region")
     p.add_argument("--region-um", type=float, default=500, help="side of each square region")
     a = p.parse_args()
     nx, ny, pitch_x, pitch_y, left, up, spots = read_fld(a.fld)
@@ -98,8 +130,13 @@ def main():
     with open(a.out + "_ends.txt", "w") as f:       # reuse with --ends to reproduce a run
         f.write(";".join(f"{round(x)},{round(y)}" for x, y in ends) + "\n")
     ppx = np.linalg.norm(np.subtract(ends[1], ends[0])) / ((nx - 1) * pitch_x)  # px per um
-    cen, area = blobs(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY))
-    res = track(cen, area, ends, nx, ny, radius=0.33 * pitch_x * ppx)
+    factor = check_mis(a.mis, a.scan, img.shape[1], img.shape[0], 1 / ppx) if a.mis else 1
+    # detection filters are tuned for 1200 dpi: detect at that scale, report in full-resolution pixels
+    zoom = min(1.0, 0.047 / ppx)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if zoom < 1: gray = cv2.resize(gray, None, fx=zoom, fy=zoom, interpolation=cv2.INTER_AREA)
+    cen, area = blobs(gray)
+    res = track(cen / zoom, area, ends, nx, ny, radius=0.33 * pitch_x * ppx)
     info = {(r, c): (w, n) for r, c, w, n in spots}
 
     with open(a.out + ".txt", "w") as f:           # index,x,y in scan pixels
@@ -112,13 +149,18 @@ def main():
             w.writerow([k, f"R{r:02d}C{c:02d}", r, c, round(x), round(y), ok, ar,
                         left + (c-1)*pitch_x, up + (r-1)*pitch_y, *info[(r, c)]])
     side = a.region_um * ppx
+    k = max(1, round(1 / zoom))                      # line width and labels follow the resolution
     for (r, c), (x, y, ok, _) in res.items():
         col = (0, 255, 0) if ok else (0, 140, 255)
-        cv2.rectangle(img, (round(x-side/2), round(y-side/2)), (round(x+side/2), round(y+side/2)), col, 1)
+        cv2.rectangle(img, (round(x-side/2), round(y-side/2)), (round(x+side/2), round(y+side/2)), col, k)
         if c == 1 or c % 10 == 0:
-            cv2.putText(img, f"{r}/{c}", (round(x)-14, round(y)-13), 0, 0.35, (0, 255, 255), 1)
-    cv2.imwrite(a.out + "_check.png", img)
-    if a.mis: write_mis(a.mis, a.out + ".mis", res, side)
+            cv2.putText(img, f"{r}/{c}", (round(x)-14*k, round(y)-13*k), 0, 0.35*k, (0, 255, 255), k)
+    view = min(1.0, 3600 / img.shape[1])
+    cv2.imwrite(a.out + "_check.png", cv2.resize(img, None, fx=view, fy=view, interpolation=cv2.INTER_AREA))
+    if a.mis:
+        keep = {key: v for key, v in res.items() if v[2] or not a.only_seen}
+        write_mis(a.mis, a.out + ".mis", keep, side, factor, a.raster)
+        print(f"{len(keep)} regions written to {a.out}.mis (flexImaging factor x{factor})")
     n = sum(v[2] for v in res.values())
     print(f"{n}/{len(res)} spots seen, {len(res)-n} interpolated; scale {ppx*1000:.1f} px/mm")
 
