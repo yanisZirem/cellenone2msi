@@ -95,17 +95,11 @@ Acquisition size grows quickly: 276 regions of 500 µm at a 10 µm raster are ab
 
 ## Limitations
 
-- A deposit seen on the image is **not proof of a cell**, nor of a single cell. Confirm occupancy with the dispenser's isolation report or images.
 - Some visible deposits can be missed; without `--only-seen`, all programmed positions are written.
 - The `.fld` describes the programmed pattern, not what was actually dispensed.
 - The image scale assumes rows close to evenly spaced along X.
 - Dust or fibres close to an expected position can attract it: always inspect the control image.
 
-## Test
-
-```bash
-python tests/test_synthetic.py
-```
 
 ## Citation
 
